@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { CheckCheck, Mail, MessagesSquare, Send, Trash2 } from 'lucide-react';
+import { CheckCheck, Mail, MessagesSquare, Send, Trash2, X } from 'lucide-react';
 import { api, attachmentURL, UnauthorizedError } from '../lib/api';
 import { fmtBytes, fmtTime } from '../lib/format';
 import type {
@@ -11,11 +11,11 @@ import type {
 import {
   Badge,
   Button,
+  Card,
   Checkbox,
   cx,
   Field,
   Input,
-  Modal,
   Select,
   Spinner,
   Textarea,
@@ -28,8 +28,15 @@ const replySubject = (f: Detail) => `Re: your feedback · ${f.app_name}`;
 
 const STATUSES: FeedbackStatus[] = ['open', 'resolved', 'spam', 'pending'];
 
-/** How often an open dialog picks up new messages — the same cadence the SDK polls at. */
+/** How often the tab in front picks up new messages — the same cadence the SDK polls at. */
 const POLL_MS = 5000;
+
+/** What a tab needs to label itself; reported up whenever the record loads or is saved. */
+export interface DetailMeta {
+  app: string;
+  snippet: string;
+  status: FeedbackStatus;
+}
 
 /** The diagnostics the client attaches, laid out as a definition list. */
 function diagnostics(f: Detail): [string, string][] {
@@ -52,16 +59,34 @@ function diagnostics(f: Detail): [string, string][] {
   ];
 }
 
+/**
+ * One feedback record, shown as a page inside its own tab.
+ *
+ * Every open tab stays mounted (the hidden ones with `display: none`), so a half-written
+ * reply or note survives switching to another tab and back. Only the tab in front polls:
+ * fetching the detail also marks the user's messages as read, which a tab nobody is
+ * looking at must not do.
+ */
 export default function FeedbackDetail({
   id,
+  active,
   onClose,
-  onChanged,
+  onMeta,
+  onDirty,
+  onSaved,
+  onDeleted,
   onUnauthorized,
 }: {
-  id: string | null;
+  id: string;
+  /** Whether this tab is the one in front. */
+  active: boolean;
   onClose: () => void;
-  /** Fired after a save or a delete — the list behind the dialog has to reload either way. */
-  onChanged: () => void;
+  onMeta: (meta: DetailMeta) => void;
+  /** Whether closing the tab would throw away unsaved edits or an unsent reply. */
+  onDirty: (dirty: boolean) => void;
+  /** The list behind the tabs has to reload after a save or a delete. */
+  onSaved: () => void;
+  onDeleted: () => void;
   onUnauthorized: () => void;
 }) {
   const toast = useToast();
@@ -69,7 +94,7 @@ export default function FeedbackDetail({
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [messages, setMessages] = useState<FeedbackMessage[]>([]);
   const [userReadSeq, setUserReadSeq] = useState(0);
-  const [status, setStatus] = useState<string>('open');
+  const [status, setStatus] = useState<FeedbackStatus>('open');
   const [note, setNote] = useState('');
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -88,19 +113,12 @@ export default function FeedbackDetail({
   }, []);
 
   // The parent passes these as inline arrows, so their identity changes on every one of its
-  // renders — including the ones the list itself triggers. Reading them through a ref keeps
-  // the fetch below keyed on `id` alone; listing them as deps would refetch (and blank the
-  // dialog) each time the list behind it re-rendered.
-  const handlers = useRef({ toast, onClose, onUnauthorized });
-  handlers.current = { toast, onClose, onUnauthorized };
+  // renders. Reading them through a ref keeps the effects below keyed on `id` alone.
+  const handlers = useRef({ toast, onClose, onMeta, onDirty, onUnauthorized });
+  handlers.current = { toast, onClose, onMeta, onDirty, onUnauthorized };
 
   useEffect(() => {
-    if (!id) {
-      setDetail(null);
-      return;
-    }
     let cancelled = false;
-    setDetail(null);
     api
       .feedbackDetail(id)
       .then((data) => {
@@ -112,8 +130,11 @@ export default function FeedbackDetail({
         setStatus(data.feedback.status);
         setNote(data.feedback.admin_note ?? '');
         setSubject(replySubject(data.feedback));
-        setReplyBody('');
-        setAlsoEmail(false);
+        handlers.current.onMeta({
+          app: data.feedback.app_name,
+          snippet: data.feedback.message,
+          status: data.feedback.status,
+        });
       })
       .catch((err) => {
         if (cancelled) return;
@@ -127,12 +148,15 @@ export default function FeedbackDetail({
     };
   }, [id]);
 
-  // While the dialog is open, pick up what the user writes in the meantime. Only the
-  // conversation is refreshed — status and note may be mid-edit and must not be reset
-  // under the cursor. A hidden tab skips its turn rather than polling nobody.
+  // While this tab is in front, pick up what the user writes in the meantime — at once on
+  // coming back to it, then on a timer. Only the conversation is refreshed: status and note
+  // may be mid-edit and must not be reset under the cursor.
+  const loaded = detail !== null;
+  // The first load has only just fetched; refreshing at once is for coming *back* to a tab.
+  const shownBefore = useRef(false);
   useEffect(() => {
-    if (!id) return;
-    const timer = setInterval(() => {
+    if (!active || !loaded) return;
+    const refresh = () => {
       if (document.visibilityState !== 'visible') return;
       api
         .feedbackDetail(id)
@@ -148,17 +172,31 @@ export default function FeedbackDetail({
           if (err instanceof UnauthorizedError) handlers.current.onUnauthorized();
           // Anything else is one missed beat; the next one tries again.
         });
-    }, POLL_MS);
+    };
+    if (shownBefore.current) refresh();
+    shownBefore.current = true;
+    const timer = setInterval(refresh, POLL_MS);
     return () => clearInterval(timer);
-  }, [id]);
+  }, [id, active, loaded]);
+
+  const triageDirty =
+    !!detail && (status !== detail.status || note !== (detail.admin_note ?? ''));
+  const dirty = triageDirty || replyBody.trim() !== '';
+
+  useEffect(() => {
+    handlers.current.onDirty(dirty);
+  }, [dirty]);
 
   async function save() {
-    if (!id) return;
+    if (!detail) return;
     setSaving(true);
     try {
       await api.patchFeedback(id, { status, admin_note: note });
+      // The tab stays open, so what was just saved becomes the new baseline.
+      setDetail({ ...detail, status, admin_note: note });
+      onMeta({ app: detail.app_name, snippet: detail.message, status });
       toast('Saved');
-      onChanged();
+      onSaved();
     } catch (err) {
       if (err instanceof UnauthorizedError) return onUnauthorized();
       toast(err instanceof Error ? err.message : 'Save failed', 'error');
@@ -168,7 +206,7 @@ export default function FeedbackDetail({
   }
 
   async function sendReply() {
-    if (!id || !detail) return;
+    if (!detail) return;
     // Without a reporter token the user can't see an in-app message, so email is the only way.
     const email = alsoEmail || !detail.in_app ? { subject } : undefined;
     setSending(true);
@@ -186,7 +224,6 @@ export default function FeedbackDetail({
   }
 
   async function remove() {
-    if (!id) return;
     const shots = attachments.length;
     if (
       !confirm(
@@ -200,136 +237,147 @@ export default function FeedbackDetail({
     try {
       await api.deleteFeedback(id);
       toast('Deleted');
-      onChanged();
+      onDeleted();
     } catch (err) {
       if (err instanceof UnauthorizedError) return onUnauthorized();
       toast(err instanceof Error ? err.message : 'Delete failed', 'error');
-    } finally {
       setDeleting(false);
     }
   }
 
   return (
-    <Modal
-      open={id !== null}
-      onClose={onClose}
-      title="Feedback detail"
-      size="lg"
-      footer={
-        detail ? (
-          <>
-            <Select
-              value={status}
-              onChange={(e) => setStatus(e.target.value)}
-              aria-label="Status"
-              className="w-36"
-            >
-              {STATUSES.map((s) => (
-                <option key={s} value={s}>
-                  {s[0].toUpperCase() + s.slice(1)}
-                </option>
-              ))}
-            </Select>
-            <Button variant="primary" onClick={save} busy={saving}>
-              Save
-            </Button>
-            {detail.email && !canReply && (
-              <a
-                href={`mailto:${detail.email}?subject=${encodeURIComponent(replySubject(detail))}`}
-                className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3.5 text-sm font-medium text-ink-2 ring-1 ring-border ring-inset transition-colors hover:bg-surface-2 hover:text-ink"
-              >
-                <Mail className="size-4" />
-                Reply by email
-              </a>
-            )}
-            <Button
-              variant="ghost"
-              busy={deleting}
-              onClick={remove}
-              className="ml-auto text-critical hover:text-critical"
-            >
-              <Trash2 className="size-4" />
-              Delete
-            </Button>
-          </>
-        ) : undefined
-      }
-    >
+    <div hidden={!active} role="tabpanel" id={`fb-panel-${id}`} aria-labelledby={`fb-tab-${id}`}>
       {!detail ? (
-        <div className="flex justify-center py-16">
+        <Card className="flex justify-center py-24">
           <Spinner />
-        </div>
+        </Card>
       ) : (
-        <div className="space-y-5">
-          <div className="flex flex-wrap items-center gap-2">
-            <Badge tone={statusTone(detail.status)}>{detail.status}</Badge>
-            {detail.category && <Badge>{detail.category}</Badge>}
-            <span className="text-xs text-ink-3">{fmtTime(detail.created_at)}</span>
-          </div>
-
-          <blockquote className="rounded-xl bg-surface-2 p-4 text-sm leading-relaxed whitespace-pre-wrap">
-            {detail.message}
-          </blockquote>
-
-          {attachments.length > 0 && (
-            <div className="flex flex-wrap gap-3">
-              {attachments.map((a) => (
-                <a
-                  key={a.idx}
-                  href={attachmentURL(a.r2_key)}
-                  target="_blank"
-                  rel="noreferrer"
-                  title={`Screenshot ${a.idx + 1} · ${fmtBytes(a.bytes)}`}
-                  className="block overflow-hidden rounded-xl ring-1 ring-border transition-shadow hover:ring-accent"
-                >
-                  <img
-                    src={attachmentURL(a.r2_key)}
-                    alt={`Screenshot ${a.idx + 1}`}
-                    loading="lazy"
-                    className="max-h-64 w-auto"
-                  />
-                </a>
-              ))}
+        <Card className="overflow-hidden">
+          <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border px-5 py-3">
+            <div className="mr-auto flex min-w-0 flex-wrap items-center gap-2">
+              <h2 className="text-sm font-semibold">{detail.app_name}</h2>
+              <Badge tone={statusTone(detail.status)}>{detail.status}</Badge>
+              {detail.category && <Badge>{detail.category}</Badge>}
+              <span className="text-xs text-ink-3 tnum">{fmtTime(detail.created_at)}</span>
             </div>
-          )}
-
-          <dl className="grid grid-cols-[max-content_1fr] gap-x-5 gap-y-1.5 rounded-xl bg-surface-2 p-4 text-[13px]">
-            {diagnostics(detail).map(([k, v]) => (
-              <div key={k} className="col-span-2 grid grid-cols-subgrid">
-                <dt className="text-ink-3">{k}</dt>
-                <dd className="break-words text-ink-2">{v}</dd>
+            <div className="flex flex-wrap items-center gap-2">
+              {/* The wrapper sets the width: the kit's `w-full` outranks a `w-*` passed in. */}
+              <div className="w-32">
+                <Select
+                  value={status}
+                  onChange={(e) => setStatus(e.target.value as FeedbackStatus)}
+                  aria-label="Status"
+                >
+                  {STATUSES.map((s) => (
+                    <option key={s} value={s}>
+                      {s[0].toUpperCase() + s.slice(1)}
+                    </option>
+                  ))}
+                </Select>
               </div>
-            ))}
-          </dl>
+              <Button variant="primary" onClick={save} busy={saving} disabled={!triageDirty}>
+                Save
+              </Button>
+              {detail.email && !canReply && (
+                <a
+                  href={`mailto:${detail.email}?subject=${encodeURIComponent(replySubject(detail))}`}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3.5 text-sm font-medium text-ink-2 ring-1 ring-border ring-inset transition-colors hover:bg-surface-2 hover:text-ink"
+                >
+                  <Mail className="size-4" />
+                  Reply by email
+                </a>
+              )}
+              <Button
+                variant="ghost"
+                busy={deleting}
+                onClick={remove}
+                className="text-critical hover:text-critical"
+                aria-label="Delete feedback"
+                title="Delete feedback"
+              >
+                <Trash2 className="size-4" />
+              </Button>
+              <Button
+                variant="ghost"
+                onClick={onClose}
+                className="px-2"
+                aria-label="Close tab"
+                title="Close tab"
+              >
+                <X className="size-4" />
+              </Button>
+            </div>
+          </header>
 
-          <Conversation
-            detail={detail}
-            messages={messages}
-            userReadSeq={userReadSeq}
-            canEmail={canReply && !!detail.email}
-            alsoEmail={alsoEmail}
-            setAlsoEmail={setAlsoEmail}
-            subject={subject}
-            setSubject={setSubject}
-            body={replyBody}
-            setBody={setReplyBody}
-            sending={sending}
-            onSend={sendReply}
-          />
+          <div className="grid lg:grid-cols-[minmax(0,1fr)_20rem]">
+            <div className="min-w-0 space-y-5 p-5">
+              <blockquote className="rounded-xl bg-surface-2 p-4 text-sm leading-relaxed whitespace-pre-wrap">
+                {detail.message}
+              </blockquote>
 
-          <Field label="Internal note">
-            {(fid) => (
-              <Textarea
-                id={fid}
-                value={note}
-                onChange={(e) => setNote(e.target.value)}
-                placeholder="Only visible here — never sent to the user."
+              {attachments.length > 0 && (
+                <div className="flex flex-wrap gap-3">
+                  {attachments.map((a) => (
+                    <a
+                      key={a.idx}
+                      href={attachmentURL(a.r2_key)}
+                      target="_blank"
+                      rel="noreferrer"
+                      title={`Screenshot ${a.idx + 1} · ${fmtBytes(a.bytes)}`}
+                      className="block overflow-hidden rounded-xl ring-1 ring-border transition-shadow hover:ring-accent"
+                    >
+                      <img
+                        src={attachmentURL(a.r2_key)}
+                        alt={`Screenshot ${a.idx + 1}`}
+                        loading="lazy"
+                        className="max-h-64 w-auto"
+                      />
+                    </a>
+                  ))}
+                </div>
+              )}
+
+              <Conversation
+                detail={detail}
+                messages={messages}
+                userReadSeq={userReadSeq}
+                canEmail={canReply && !!detail.email}
+                alsoEmail={alsoEmail}
+                setAlsoEmail={setAlsoEmail}
+                subject={subject}
+                setSubject={setSubject}
+                body={replyBody}
+                setBody={setReplyBody}
+                sending={sending}
+                onSend={sendReply}
               />
-            )}
-          </Field>
-        </div>
+            </div>
+
+            <aside className="min-w-0 space-y-5 border-t border-border p-5 lg:border-t-0 lg:border-l">
+              <Field label="Internal note" hint="Saved with the status — never sent to the user.">
+                {(fid) => (
+                  <Textarea
+                    id={fid}
+                    value={note}
+                    onChange={(e) => setNote(e.target.value)}
+                    placeholder="Only visible here."
+                  />
+                )}
+              </Field>
+
+              <dl className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1.5 text-[13px]">
+                {diagnostics(detail).map(([k, v]) => (
+                  <div key={k} className="col-span-2 grid grid-cols-subgrid">
+                    <dt className="text-ink-3">{k}</dt>
+                    <dd className="break-words text-ink-2">{v}</dd>
+                  </div>
+                ))}
+              </dl>
+            </aside>
+          </div>
+        </Card>
       )}
-    </Modal>
+    </div>
   );
 }
 
@@ -464,7 +512,7 @@ function Conversation({
       ) : detail.email ? (
         <p className="text-xs text-ink-3">
           Sending from the console needs the EMAIL_FROM secret and a sender domain onboarded
-          to Cloudflare Email Sending. Until then, use the “Reply by email” button below to
+          to Cloudflare Email Sending. Until then, use the “Reply by email” button above to
           open your mail client.
         </p>
       ) : (

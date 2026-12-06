@@ -59,7 +59,10 @@ function Console() {
       onAppID={setAppID}
       onSignOut={signOut}
     >
-      {tab === 'feedback' && <Feedback appID={appID} onUnauthorized={onUnauthorized} />}
+      {/* Kept mounted while another section shows, so open feedback tabs and their drafts survive. */}
+      <div hidden={tab !== 'feedback'}>
+        <Feedback appID={appID} active={tab === 'feedback'} onUnauthorized={onUnauthorized} />
+      </div>
       {tab === 'stats' && <Stats appID={appID} onUnauthorized={onUnauthorized} />}
       {tab === 'prompts' && <Prompts appID={appID} onUnauthorized={onUnauthorized} />}
       {tab === 'apps' && (
