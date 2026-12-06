@@ -65,6 +65,8 @@ export const LIMITS = {
   jsonBodyBytes: 64 * 1024,
   /** Upload token lifetime, in seconds. */
   uploadTokenTTL: 15 * 60,
+  /** Maximum images in one conversation message. */
+  maxMessageAttachments: 4,
   /** Maximum characters in one conversation message. */
   messageChars: 4000,
   /** Accepted attachment MIME types. */

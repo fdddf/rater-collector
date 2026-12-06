@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { CheckCheck, Mail, MessagesSquare, Send, Trash2, X } from 'lucide-react';
+import { CheckCheck, ImagePlus, Mail, MessagesSquare, Send, Trash2, X } from 'lucide-react';
 import { api, attachmentURL, UnauthorizedError } from '../lib/api';
 import { fmtBytes, fmtTime } from '../lib/format';
+import { MAX_IMAGES, prepareImage } from '../lib/images';
+import { Linkified } from '../lib/linkify';
 import type {
   Attachment,
   FeedbackDetail as Detail,
@@ -102,6 +104,7 @@ export default function FeedbackDetail({
   const [replyBody, setReplyBody] = useState('');
   const [alsoEmail, setAlsoEmail] = useState(false);
   const [sending, setSending] = useState(false);
+  const [images, setImages] = useState<PendingImage[]>([]);
   // Whether the Worker can send mail itself. Failing quietly leaves the mailto: fallback.
   const [canReply, setCanReply] = useState(false);
 
@@ -181,7 +184,7 @@ export default function FeedbackDetail({
 
   const triageDirty =
     !!detail && (status !== detail.status || note !== (detail.admin_note ?? ''));
-  const dirty = triageDirty || replyBody.trim() !== '';
+  const dirty = triageDirty || replyBody.trim() !== '' || images.length > 0;
 
   useEffect(() => {
     handlers.current.onDirty(dirty);
@@ -211,9 +214,18 @@ export default function FeedbackDetail({
     const email = alsoEmail || !detail.in_app ? { subject } : undefined;
     setSending(true);
     try {
-      const { message } = await api.sendMessage(id, { body: replyBody, email });
+      // Pictures go up first; the message then names them. A key already uploaded on an
+      // earlier, failed attempt is simply uploaded again — the Worker replaces it.
+      for (const image of images) await api.uploadImage(id, image.key, image.blob);
+      const { message } = await api.sendMessage(id, {
+        body: replyBody,
+        email,
+        attachments: images.map((i) => i.key),
+      });
       setMessages((prev) => [...prev, message]);
       setReplyBody('');
+      images.forEach((i) => URL.revokeObjectURL(i.preview));
+      setImages([]);
       toast(email ? 'Sent and emailed' : 'Sent');
     } catch (err) {
       if (err instanceof UnauthorizedError) return onUnauthorized();
@@ -311,8 +323,8 @@ export default function FeedbackDetail({
 
           <div className="grid lg:grid-cols-[minmax(0,1fr)_20rem]">
             <div className="min-w-0 space-y-5 p-5">
-              <blockquote className="rounded-xl bg-surface-2 p-4 text-sm leading-relaxed whitespace-pre-wrap">
-                {detail.message}
+              <blockquote className="rounded-xl bg-surface-2 p-4 text-sm leading-relaxed break-words whitespace-pre-wrap">
+                <Linkified text={detail.message} />
               </blockquote>
 
               {attachments.length > 0 && (
@@ -348,6 +360,8 @@ export default function FeedbackDetail({
                 setSubject={setSubject}
                 body={replyBody}
                 setBody={setReplyBody}
+                images={images}
+                setImages={setImages}
                 sending={sending}
                 onSend={sendReply}
               />
@@ -398,6 +412,8 @@ function Conversation({
   setSubject,
   body,
   setBody,
+  images,
+  setImages,
   sending,
   onSend,
 }: {
@@ -411,12 +427,43 @@ function Conversation({
   setSubject: (v: string) => void;
   body: string;
   setBody: (v: string) => void;
+  images: PendingImage[];
+  setImages: (update: (prev: PendingImage[]) => PendingImage[]) => void;
   sending: boolean;
   onSend: () => void;
 }) {
   const emailOnly = !detail.in_app;
   const emailing = emailOnly || alsoEmail;
   const canCompose = detail.in_app || canEmail;
+  // Pictures reach the user only inside the app.
+  const canAttach = detail.in_app;
+  const toast = useToast();
+  const fileInput = useRef<HTMLInputElement>(null);
+
+  async function addImages(files: Iterable<File>) {
+    const picked = [...files].filter((f) => f.type.startsWith('image/'));
+    const room = MAX_IMAGES - images.length;
+    if (picked.length > room) toast(`Up to ${MAX_IMAGES} images per message.`, 'error');
+    for (const file of picked.slice(0, Math.max(room, 0))) {
+      try {
+        const blob = await prepareImage(file);
+        const key = `console-${crypto.randomUUID()}`;
+        setImages((prev) =>
+          prev.length >= MAX_IMAGES ? prev : [...prev, { key, blob, preview: URL.createObjectURL(blob) }],
+        );
+      } catch (err) {
+        toast(err instanceof Error ? err.message : 'That image couldn’t be read.', 'error');
+      }
+    }
+  }
+
+  function removeImage(key: string) {
+    setImages((prev) => {
+      const gone = prev.find((i) => i.key === key);
+      if (gone) URL.revokeObjectURL(gone.preview);
+      return prev.filter((i) => i.key !== key);
+    });
+  }
 
   // Nothing to show and no way to say anything: leave the footer's mailto: to it.
   if (messages.length === 0 && !canCompose) return null;
@@ -445,7 +492,32 @@ function Conversation({
                     mine ? 'bg-accent-wash ring-1 ring-accent/30 ring-inset' : 'bg-surface-2',
                   )}
                 >
-                  <p className="whitespace-pre-wrap text-ink">{m.body}</p>
+                  {m.body && (
+                    <p className="break-words whitespace-pre-wrap text-ink">
+                      <Linkified text={m.body} />
+                    </p>
+                  )}
+                  {m.attachments && m.attachments.length > 0 && (
+                    <div className={cx('flex flex-wrap gap-2', m.body && 'mt-2', mine && 'justify-end')}>
+                      {m.attachments.map((a, i) => (
+                        <a
+                          key={a.id}
+                          href={attachmentURL(a.r2_key)}
+                          target="_blank"
+                          rel="noreferrer"
+                          title={`Image ${i + 1} · ${fmtBytes(a.bytes)}`}
+                          className="block overflow-hidden rounded-lg ring-1 ring-border transition-shadow hover:ring-accent"
+                        >
+                          <img
+                            src={attachmentURL(a.r2_key)}
+                            alt={`Image ${i + 1}`}
+                            loading="lazy"
+                            className="max-h-48 w-auto"
+                          />
+                        </a>
+                      ))}
+                    </div>
+                  )}
                   <div className="mt-1 flex flex-wrap items-center gap-x-2 text-[11px] text-ink-3">
                     <span>{mine ? 'You' : 'User'} · {fmtTime(m.created_at)}</span>
                     {m.email_to && (
@@ -476,15 +548,64 @@ function Conversation({
                 id={fid}
                 value={body}
                 onChange={(e) => setBody(e.target.value)}
+                onPaste={(e) => {
+                  if (!canAttach) return;
+                  const files = [...e.clipboardData.files].filter((f) => f.type.startsWith('image/'));
+                  if (files.length === 0) return;
+                  e.preventDefault();
+                  void addImages(files);
+                }}
                 rows={4}
                 placeholder={
                   emailOnly
                     ? 'Sent to the user as plain text. Their reply goes to your support inbox, not back into this console.'
-                    : 'Plain text. The user sees it next time they open the conversation in the app.'
+                    : 'Plain text — links become tappable. Paste or attach images. The user sees it next time they open the conversation in the app.'
                 }
               />
             )}
           </Field>
+          {canAttach && (
+            <div className="flex flex-wrap items-center gap-2">
+              {images.map((image) => (
+                <div key={image.key} className="relative">
+                  <img
+                    src={image.preview}
+                    alt=""
+                    className="size-16 rounded-lg object-cover ring-1 ring-border"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => removeImage(image.key)}
+                    className="absolute -top-1.5 -right-1.5 rounded-full bg-ink p-0.5 text-surface shadow"
+                    aria-label="Remove image"
+                    title="Remove image"
+                  >
+                    <X className="size-3" />
+                  </button>
+                </div>
+              ))}
+              {images.length < MAX_IMAGES && (
+                <Button variant="ghost" onClick={() => fileInput.current?.click()} disabled={sending}>
+                  <ImagePlus className="size-4" />
+                  Add image
+                </Button>
+              )}
+              <input
+                ref={fileInput}
+                type="file"
+                accept="image/*"
+                multiple
+                hidden
+                onChange={(e) => {
+                  if (e.target.files) void addImages(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+              {images.length > 0 && alsoEmail && (
+                <span className="text-xs text-ink-3">The email carries the text only; images stay in the app.</span>
+              )}
+            </div>
+          )}
           {!emailOnly && canEmail && (
             <Checkbox
               label={`Also email it to ${detail.email}`}
@@ -502,7 +623,10 @@ function Conversation({
           <Button
             variant="primary"
             busy={sending}
-            disabled={!body.trim() || (emailing && !subject.trim())}
+            disabled={
+              (!body.trim() && images.length === 0) ||
+              (emailing && (!subject.trim() || !body.trim()))
+            }
             onClick={onSend}
           >
             <Send className="size-4" />
@@ -522,4 +646,11 @@ function Conversation({
       )}
     </section>
   );
+}
+
+/** A picture waiting in the composer. `key` is what it's uploaded under. */
+interface PendingImage {
+  key: string;
+  blob: Blob;
+  preview: string;
 }

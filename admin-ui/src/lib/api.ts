@@ -83,7 +83,16 @@ export const api = {
       user_read_seq: number;
     }>(`/feedback/${encodeURIComponent(id)}`),
   /** Posts into the in-app conversation; with `email`, also sends the same text by email. */
-  sendMessage: (id: string, body: { body: string; email?: { subject: string } }) =>
+  /** Step one of sending a picture: the raw image under a key the console picks. */
+  uploadImage: (id: string, key: string, image: Blob) =>
+    request<{ upload_key: string; bytes: number }>(
+      `/feedback/${encodeURIComponent(id)}/uploads/${encodeURIComponent(key)}`,
+      { method: 'PUT', body: image, headers: { 'Content-Type': image.type } },
+    ),
+  sendMessage: (
+    id: string,
+    body: { body: string; email?: { subject: string }; attachments?: string[] },
+  ) =>
     send<{ message: FeedbackMessage }>('POST', `/feedback/${encodeURIComponent(id)}/messages`, body),
   patchFeedback: (id: string, body: { status?: string; admin_note?: string }) =>
     send<{ ok: true }>('PATCH', `/feedback/${encodeURIComponent(id)}`, body),

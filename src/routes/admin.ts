@@ -10,7 +10,15 @@ import {
   promptTranslateSchema,
 } from '../lib/schemas';
 import { emailConfig, emailConfigured, sendReplyEmail } from '../lib/email';
-import { deleteFeedback, MESSAGE_COLUMNS, type MessageRow } from '../lib/feedback';
+import {
+  attachmentsFor,
+  checkUploads,
+  claimUploads,
+  deleteFeedback,
+  MESSAGE_COLUMNS,
+  storeMessageUpload,
+  type MessageRow,
+} from '../lib/feedback';
 import {
   translateConfig,
   translateConfigured,
@@ -403,7 +411,7 @@ api.get('/feedback/:id', async (c) => {
     .bind(id)
     .all<MessageRow & { email_to: string | null; email_subject: string | null }>();
 
-  const list = messages ?? [];
+  const list = await attachmentsFor(c.env, id, messages ?? [], true);
   const newest = list.at(-1)?.seq ?? 0;
   if (newest > (row.admin_read_seq as number)) {
     await c.env.DB.prepare('UPDATE feedback SET admin_read_seq = MAX(admin_read_seq, ?) WHERE id = ?')
@@ -464,7 +472,7 @@ api.post('/feedback/:id/messages', async (c) => {
   if (!parsed.success) {
     throw Errors.badRequest(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '));
   }
-  const { body, email } = parsed.data;
+  const { body, email, attachments } = parsed.data;
 
   const id = c.req.param('id');
   const row = await c.env.DB.prepare('SELECT id, email, reporter_hash FROM feedback WHERE id = ?')
@@ -477,6 +485,11 @@ api.post('/feedback/:id/messages', async (c) => {
       'This feedback came from an app version without in-app conversations — reply by email instead.',
     );
   }
+  if (attachments.length > 0 && row.reporter_hash === null) {
+    throw Errors.badRequest('Images reach the user only in the app, and this feedback came from a version without it.');
+  }
+  if (email && !body) throw Errors.badRequest('An email needs some text.');
+  await checkUploads(c.env, id, 'admin', attachments);
 
   let emailed: { to: string; subject: string; providerID: string } | null = null;
   if (email) {
@@ -496,6 +509,7 @@ api.post('/feedback/:id/messages', async (c) => {
     .bind(newID('msg'), id, body, emailed?.to ?? null, emailed?.subject ?? null,
       emailed?.providerID ?? null, now)
     .first<MessageRow & { email_to: string | null; email_subject: string | null }>();
+  await claimUploads(c.env, id, 'admin', message!.id, attachments);
 
   // Answering is reading: whatever the user wrote before this is no longer waiting.
   await c.env.DB.prepare(
@@ -504,7 +518,31 @@ api.post('/feedback/:id/messages', async (c) => {
     .bind(now, message!.seq, id)
     .run();
 
-  return c.json({ message }, 201);
+  const [withAttachments] = await attachmentsFor(c.env, id, [message!], true);
+  return c.json({ message: withAttachments }, 201);
+});
+
+/**
+ * One picture for the console's next message — the same two-step send as the app's.
+ * The key is the console's; re-uploading under it replaces the picture.
+ */
+api.put('/feedback/:id/uploads/:key', async (c) => {
+  const id = c.req.param('id');
+  const row = await c.env.DB.prepare('SELECT app_id FROM feedback WHERE id = ?')
+    .bind(id)
+    .first<{ app_id: string }>();
+  if (!row) throw Errors.notFound('No such feedback.');
+
+  const stored = await storeMessageUpload(c.env, {
+    appID: row.app_id,
+    feedbackID: id,
+    author: 'admin',
+    uploadKey: c.req.param('key'),
+    contentType: c.req.header('Content-Type'),
+    declaredLength: c.req.header('Content-Length'),
+    body: () => c.req.arrayBuffer(),
+  });
+  return c.json(stored, 201);
 });
 
 api.delete('/feedback/:id', async (c) => {

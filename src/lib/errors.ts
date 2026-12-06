@@ -16,6 +16,7 @@ export const Errors = {
   unauthorized: (msg = 'Missing or invalid API key.') => apiError(401, 'unauthorized', msg),
   forbidden: (msg = 'Access denied.') => apiError(403, 'forbidden', msg),
   notFound: (msg = 'Not found.') => apiError(404, 'not_found', msg),
+  conflict: (msg: string) => apiError(409, 'conflict', msg),
   badRequest: (msg: string) => apiError(400, 'bad_request', msg),
   payloadTooLarge: (msg: string) => apiError(413, 'payload_too_large', msg),
   unsupportedMedia: (msg: string) => apiError(415, 'unsupported_media_type', msg),

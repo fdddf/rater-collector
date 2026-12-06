@@ -1354,6 +1354,155 @@ describe('in-app conversations', () => {
     ).toBeNull();
     expect(await env.DB.prepare('SELECT id FROM feedback WHERE id = ?').bind(theirs).first()).not.toBeNull();
   });
+
+  describe('pictures', () => {
+    const upload = (id: string, reporter: string, key: string, type = 'image/png') =>
+      request(`/v1/threads/${id}/uploads/${key}`, {
+        method: 'PUT',
+        headers: { ...as(reporter), 'Content-Type': type },
+        body: tinyPNG(),
+      });
+
+    const sayWith = (id: string, reporter: string, body: string, attachments: string[], key = `msg-${crypto.randomUUID()}`) =>
+      request(`/v1/threads/${id}/messages`, {
+        method: 'POST',
+        headers: as(reporter),
+        body: JSON.stringify({ idempotency_key: key, body, attachments }),
+      });
+
+    it('sends a picture with no words, and serves it back to the thread only', async () => {
+      const reporter = newReporter();
+      const id = await submitFeedback({}, reporter);
+
+      expect((await upload(id, reporter, 'upload-0001')).status).toBe(201);
+      const sent = await sayWith(id, reporter, '', ['upload-0001']);
+      expect(sent.status).toBe(201);
+      const { message } = await sent.json<any>();
+      expect(message.body).toBe('');
+      expect(message.attachments).toHaveLength(1);
+      expect(message.attachments[0]).toMatchObject({ content_type: 'image/png' });
+      expect(message.attachments[0].r2_key).toBeUndefined();
+
+      const image = await request(`/v1/threads/${id}/attachments/${message.attachments[0].id}`, { headers: as(reporter) });
+      expect(image.status).toBe(200);
+      expect(image.headers.get('Content-Type')).toBe('image/png');
+      expect((await image.arrayBuffer()).byteLength).toBe(tinyPNG().byteLength);
+
+      const stranger = await request(`/v1/threads/${id}/attachments/${message.attachments[0].id}`, { headers: as(newReporter()) });
+      expect(stranger.status).toBe(404);
+
+      const { messages, thread } = await (await request(`/v1/threads/${id}`, { headers: as(reporter) })).json<any>();
+      expect(messages[0].attachments.map((a: any) => a.id)).toEqual([message.attachments[0].id]);
+      expect(thread.preview).toBe('');
+    });
+
+    it('lists the feedback’s own screenshots and serves them', async () => {
+      const reporter = newReporter();
+      const created = await request('/v1/feedback', {
+        method: 'POST',
+        headers: as(reporter),
+        body: JSON.stringify(validBody({ attachment_count: 1 })),
+      });
+      const { id, upload_token } = await created.json<any>();
+      await request(`/v1/feedback/${id}/attachments/0`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${upload_token}`, 'Content-Type': 'image/png' },
+        body: tinyPNG(),
+      });
+      await request(`/v1/feedback/${id}/complete`, { method: 'POST', headers: clientHeaders });
+
+      const { thread } = await (await request(`/v1/threads/${id}`, { headers: as(reporter) })).json<any>();
+      expect(thread.attachments).toHaveLength(1);
+      const image = await request(`/v1/threads/${id}/attachments/${thread.attachments[0].id}`, { headers: as(reporter) });
+      expect(image.status).toBe(200);
+    });
+
+    it('refuses a message naming a picture that was never uploaded', async () => {
+      const reporter = newReporter();
+      const id = await submitFeedback({}, reporter);
+      expect((await sayWith(id, reporter, 'See this', ['never-uploaded'])).status).toBe(400);
+      const { messages } = await (await request(`/v1/threads/${id}`, { headers: as(reporter) })).json<any>();
+      expect(messages).toHaveLength(0);
+    });
+
+    it('refuses a non-image and an upload to someone else’s thread', async () => {
+      const reporter = newReporter();
+      const id = await submitFeedback({}, reporter);
+      expect((await upload(id, reporter, 'upload-0001', 'text/html')).status).toBe(415);
+      expect((await upload(id, newReporter(), 'upload-0002')).status).toBe(404);
+    });
+
+    it('keeps one picture through a retried upload and a resent message', async () => {
+      const reporter = newReporter();
+      const id = await submitFeedback({}, reporter);
+      await upload(id, reporter, 'upload-0001');
+      await upload(id, reporter, 'upload-0001');
+
+      const first = await sayWith(id, reporter, 'Look', ['upload-0001'], 'same-key-123');
+      const again = await sayWith(id, reporter, 'Look', ['upload-0001'], 'same-key-123');
+      expect(first.status).toBe(201);
+      expect(again.status).toBe(200);
+      expect((await again.json<any>()).message.attachments).toHaveLength(1);
+
+      // Claimed now: another message can't take it, and it can't be overwritten.
+      expect((await sayWith(id, reporter, 'Again', ['upload-0001'])).status).toBe(409);
+      expect((await upload(id, reporter, 'upload-0001')).status).toBe(409);
+
+      const rows = await env.DB.prepare('SELECT COUNT(*) AS n FROM message_attachments WHERE feedback_id = ?')
+        .bind(id)
+        .first<{ n: number }>();
+      expect(rows?.n).toBe(1);
+    });
+
+    it('lets the console send pictures, and the user see them', async () => {
+      const reporter = newReporter();
+      const id = await submitFeedback({}, reporter);
+
+      const put = await request(`/admin/api/feedback/${id}/uploads/console-0001`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${ADMIN_TOKEN}`, 'Content-Type': 'image/png' },
+        body: tinyPNG(),
+      });
+      expect(put.status).toBe(201);
+
+      const sent = await request(`/admin/api/feedback/${id}/messages`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ body: 'Like this: https://example.com/help', attachments: ['console-0001'] }),
+      });
+      expect(sent.status).toBe(201);
+      const { message } = await sent.json<any>();
+      expect(message.attachments[0].r2_key).toContain(`/${id}/messages/`);
+
+      // The user can't claim the console's upload.
+      expect((await sayWith(id, reporter, '', ['console-0001'])).status).toBe(400);
+
+      const { messages } = await (await request(`/v1/threads/${id}`, { headers: as(reporter) })).json<any>();
+      expect(messages[0]).toMatchObject({ author: 'admin', body: 'Like this: https://example.com/help' });
+      const image = await request(`/v1/threads/${id}/attachments/${messages[0].attachments[0].id}`, { headers: as(reporter) });
+      expect(image.status).toBe(200);
+
+      const detail = await (await request(`/admin/api/feedback/${id}`, { headers: adminHeaders })).json<any>();
+      expect(detail.messages[0].attachments[0].r2_key).toBe(message.attachments[0].r2_key);
+    });
+
+    it('removes the pictures from R2 when the history is deleted', async () => {
+      const reporter = newReporter();
+      const id = await submitFeedback({}, reporter);
+      await upload(id, reporter, 'upload-0001');
+      await upload(id, reporter, 'orphan-0001');
+      await sayWith(id, reporter, '', ['upload-0001']);
+      const { results } = await env.DB.prepare('SELECT r2_key FROM message_attachments WHERE feedback_id = ?')
+        .bind(id)
+        .all<{ r2_key: string }>();
+      expect(results).toHaveLength(2);
+
+      await request('/v1/threads', { method: 'DELETE', headers: as(reporter) });
+      for (const { r2_key } of results ?? []) expect(await env.ATTACHMENTS.get(r2_key)).toBeNull();
+      const left = await env.DB.prepare('SELECT COUNT(*) AS n FROM message_attachments').first<{ n: number }>();
+      expect(left?.n).toBe(0);
+    });
+  });
 });
 
 describe('rate limiting', () => {

@@ -108,10 +108,19 @@ export const feedbackPatchSchema = z
   });
 
 /** Request body for a user's message in an in-app conversation. */
-export const threadMessageSchema = z.object({
-  idempotency_key: z.string().trim().min(8).max(128),
-  body: z.string().trim().min(1).max(LIMITS.messageChars),
-});
+/** Upload keys a message claims — see `storeMessageUpload`. */
+const messageAttachments = z.array(z.string().min(1).max(128)).max(LIMITS.maxMessageAttachments).default([]);
+
+/** A message needs words, a picture, or both. */
+const notEmpty = (m: { body: string; attachments: string[] }) => m.body.length > 0 || m.attachments.length > 0;
+
+export const threadMessageSchema = z
+  .object({
+    idempotency_key: z.string().trim().min(8).max(128),
+    body: z.string().trim().max(LIMITS.messageChars).default(''),
+    attachments: messageAttachments,
+  })
+  .refine(notEmpty, { message: 'A message needs text or an image.', path: ['body'] });
 
 /** Request body for moving the user's read marker forward. */
 export const threadReadSchema = z.object({
@@ -125,7 +134,10 @@ export const threadReadSchema = z.object({
  * it's the address the user left on the feedback itself, so the console can't be talked
  * into mailing somewhere else.
  */
-export const adminMessageSchema = z.object({
-  body: z.string().trim().min(1).max(10000),
-  email: z.object({ subject: z.string().trim().min(1).max(200) }).optional(),
-});
+export const adminMessageSchema = z
+  .object({
+    body: z.string().trim().max(10000).default(''),
+    email: z.object({ subject: z.string().trim().min(1).max(200) }).optional(),
+    attachments: messageAttachments,
+  })
+  .refine(notEmpty, { message: 'A message needs text or an image.', path: ['body'] });

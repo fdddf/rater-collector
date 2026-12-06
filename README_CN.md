@@ -162,9 +162,11 @@ App key 是公开的，分辨不出"是谁在问"。reporter token 可以：SDK 
 |---|---|
 | `GET /v1/threads?before=` | 调用方自己的会话，按最近活动倒序：`{ id, status, category, preview, last_author, last_message_at, unread_count }`。`status` 只有 `open` 和 `resolved`。 |
 | `GET /v1/threads/:id?after=<seq>` | 会话头加全部消息，或只返回 `after` 之后的 —— 会话页打开时客户端轮询的就是它。 |
-| `POST /v1/threads/:id/messages` | `{ idempotency_key, body }` → `201 { message }`。和提交一样幂等；用户回复会把已解决的会话重新打开，并推送一条 "New reply" 通知。 |
+| `PUT /v1/threads/:id/uploads/:key` | 为下一条消息上传一张图片，请求体就是原始图片（JPEG / PNG / HEIC / WebP，≤ 5 MB）。`key` 由客户端指定（8–128 个 `A-Za-z0-9._-`），重复 PUT 会覆盖而不是新增。 |
+| `POST /v1/threads/:id/messages` | `{ idempotency_key, body, attachments? }` → `201 { message }`。`attachments` 最多列 4 个上传 key，有图片时 `body` 可为空；消息里带 `attachments: [{ id, content_type, bytes }]`。和提交一样幂等；用户回复会把已解决的会话重新打开，并推送一条 "New reply" 通知。 |
 | `POST /v1/threads/:id/read` | `{ seq }` 推进已读位置。只进不退，也不会超过最新一条。 |
 | `GET /v1/inbox` | `{ unread_count, unread_threads }`，给 app 里的角标用。 |
+| `GET /v1/threads/:id/attachments/:attachmentID` | 会话里的图片，或反馈本身的截图（在 `thread.attachments` 里列出）。 |
 | `DELETE /v1/threads` | 删除这个 token 发过的一切 —— 反馈、消息、截图。 |
 
 传输方式是轮询。RaterKit 在会话页打开时每 5 秒拉一次，列表页每 15 秒，app 回到前台时拉一次 `/v1/inbox`。时间戳是 Unix 毫秒；`seq` 只增不减，所以 `after=` 不会漏消息。

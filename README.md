@@ -166,7 +166,9 @@ The app key is public, so it can't say *who* is asking. The reporter token can: 
 |---|---|
 | `GET /v1/threads?before=` | The caller's threads, most recent activity first: `{ id, status, category, preview, last_author, last_message_at, unread_count }`. `status` is only `open` or `resolved`. |
 | `GET /v1/threads/:id?after=<seq>` | The thread header plus its messages, or only those past `after` — what a client polls while the conversation is on screen. |
-| `POST /v1/threads/:id/messages` | `{ idempotency_key, body }` → `201 { message }`. Idempotent like submissions; writing back reopens a resolved thread and pushes a "New reply" notification. |
+| `PUT /v1/threads/:id/uploads/:key` | One picture for the next message, the raw image as the body (JPEG / PNG / HEIC / WebP, ≤ 5 MB). `key` is the client's (8–128 of `A-Za-z0-9._-`); repeating the PUT replaces the picture. |
+| `POST /v1/threads/:id/messages` | `{ idempotency_key, body, attachments? }` → `201 { message }`. `attachments` names up to 4 upload keys; `body` may be empty when it does. Idempotent like submissions; writing back reopens a resolved thread and pushes a "New reply" notification. Messages carry `attachments: [{ id, content_type, bytes }]`. |
+| `GET /v1/threads/:id/attachments/:attachmentID` | A picture from the conversation, or one of the feedback's own screenshots (listed as `thread.attachments`). |
 | `POST /v1/threads/:id/read` | `{ seq }` moves the read marker. Forward only, and never past the newest message. |
 | `GET /v1/inbox` | `{ unread_count, unread_threads }` for the app's badge. |
 | `DELETE /v1/threads` | Erases everything this token ever sent — feedback, messages, screenshots. |

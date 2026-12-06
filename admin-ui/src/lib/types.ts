@@ -66,6 +66,16 @@ export interface FeedbackMessage {
   /** Set on an admin message that was also emailed. */
   email_to: string | null;
   email_subject: string | null;
+  /** Pictures sent with the message, in order. */
+  attachments?: MessageAttachment[];
+}
+
+/** A picture inside a conversation. */
+export interface MessageAttachment {
+  id: string;
+  r2_key: string;
+  content_type: string;
+  bytes: number;
 }
 
 export interface Attachment {

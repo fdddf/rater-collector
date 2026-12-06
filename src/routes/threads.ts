@@ -1,9 +1,17 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { requireAppKey, requireReporter } from '../middleware/auth';
 import { rateLimit } from '../middleware/ratelimit';
 import { newID } from '../lib/crypto';
 import { Errors } from '../lib/errors';
-import { deleteFeedback, MESSAGE_COLUMNS, type MessageRow } from '../lib/feedback';
+import {
+  attachmentsFor,
+  checkUploads,
+  claimUploads,
+  deleteFeedback,
+  MESSAGE_COLUMNS,
+  storeMessageUpload,
+  type MessageRow,
+} from '../lib/feedback';
 import { notifyNewFeedback } from '../lib/notify';
 import { threadMessageSchema, threadReadSchema } from '../lib/schemas';
 import type { HonoEnv } from '../types';
@@ -20,6 +28,10 @@ import type { HonoEnv } from '../types';
  *
  * Clients poll: `GET /threads/:id?after=<seq>` while a conversation is on screen, and
  * `GET /inbox` for the unread badge.
+ *
+ * Pictures: `PUT /threads/:id/uploads/:key` first, then a message naming those keys in
+ * `attachments`. Both sides' pictures, and the feedback's own screenshots, are read back
+ * through `GET /threads/:id/attachments/:attachmentID` — the same scope as the thread.
  */
 export const threadRoutes = new Hono<HonoEnv>();
 
@@ -126,14 +138,21 @@ threadRoutes.get('/threads/:id', requireAppKey, requireReporter, rateLimit('READ
     .bind(id, after)
     .all<MessageRow>();
 
+  const { results: screenshots } = await c.env.DB.prepare(
+    'SELECT id, content_type, bytes FROM attachments WHERE feedback_id = ? ORDER BY idx',
+  )
+    .bind(id)
+    .all<{ id: string; content_type: string; bytes: number }>();
+
   return c.json({
     thread: {
       ...summarize(row),
       // The opening message in full; `preview` is only the latest one, cut short.
       message: row.message,
       attachment_count: row.attachment_count,
+      attachments: screenshots ?? [],
     },
-    messages: results ?? [],
+    messages: await attachmentsFor(c.env, id, results ?? []),
   });
 });
 
@@ -152,7 +171,7 @@ threadRoutes.post('/threads/:id/messages', requireAppKey, requireReporter, rateL
   if (!parsed.success) {
     throw Errors.badRequest(parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '));
   }
-  const { idempotency_key, body } = parsed.data;
+  const { idempotency_key, body, attachments } = parsed.data;
 
   const thread = await c.env.DB.prepare(
     `SELECT f.id, f.category, f.email, f.app_version, f.device_model, f.os_version,
@@ -173,6 +192,14 @@ threadRoutes.post('/threads/:id/messages', requireAppKey, requireReporter, rateL
     }>();
   if (!thread) throw Errors.notFound('No such thread.');
 
+  // A resend of a message that did land finds its pictures claimed by itself.
+  const prior = await c.env.DB.prepare(
+    'SELECT id FROM feedback_messages WHERE feedback_id = ? AND idempotency_key = ?',
+  )
+    .bind(id, idempotency_key)
+    .first<{ id: string }>();
+  await checkUploads(c.env, id, 'user', attachments, prior?.id);
+
   const now = Date.now();
   // DO NOTHING + RETURNING yields no row on a repeat key, which is how a duplicate shows
   // itself without a separate lookup racing a concurrent resend.
@@ -191,8 +218,13 @@ threadRoutes.post('/threads/:id/messages', requireAppKey, requireReporter, rateL
     )
       .bind(id, idempotency_key)
       .first<MessageRow>();
-    return c.json({ message: existing, duplicate: true });
+    // Finishes the claim, in case the first attempt died between the two writes.
+    await claimUploads(c.env, id, 'user', existing!.id, attachments);
+    const [message] = await attachmentsFor(c.env, id, [existing!]);
+    return c.json({ message, duplicate: true });
   }
+
+  await claimUploads(c.env, id, 'user', inserted.id, attachments);
 
   await c.env.DB.prepare(
     `UPDATE feedback
@@ -210,17 +242,80 @@ threadRoutes.post('/threads/:id/messages', requireAppKey, requireReporter, rateL
       appID: app.id,
       feedbackID: id,
       category: thread.category,
-      message: body,
+      message: body || '(image)',
       email: thread.email,
       appVersion: thread.app_version,
       deviceModel: thread.device_model,
       osVersion: thread.os_version,
-      attachmentCount: 0,
+      attachmentCount: attachments.length,
       country: thread.ip_country,
     }),
   );
 
-  return c.json({ message: inserted, duplicate: false }, 201);
+  const [message] = await attachmentsFor(c.env, id, [inserted]);
+  return c.json({ message, duplicate: false }, 201);
+});
+
+/** The thread, if the caller may write to it — the same scope as every route here. */
+async function ownThread(c: Context<HonoEnv>, id: string): Promise<void> {
+  const row = await c.env.DB.prepare(
+    `SELECT f.id FROM feedback f WHERE f.id = ? AND f.app_id = ? AND f.reporter_hash = ? AND ${VISIBLE}`,
+  )
+    .bind(id, c.get('app').id, c.get('reporter'))
+    .first<{ id: string }>();
+  if (!row) throw Errors.notFound('No such thread.');
+}
+
+/**
+ * PUT /v1/threads/:id/uploads/:key — one picture, ahead of the message that sends it.
+ *
+ * The raw image is the body, like the feedback's own screenshots. The key is the
+ * client's: repeating the PUT replaces the picture, so a retry never adds a second one.
+ */
+threadRoutes.put('/threads/:id/uploads/:key', requireAppKey, requireReporter, rateLimit('MESSAGE_LIMIT'), async (c) => {
+  const id = c.req.param('id');
+  await ownThread(c, id);
+  const stored = await storeMessageUpload(c.env, {
+    appID: c.get('app').id,
+    feedbackID: id,
+    author: 'user',
+    uploadKey: c.req.param('key'),
+    contentType: c.req.header('Content-Type'),
+    declaredLength: c.req.header('Content-Length'),
+    body: () => c.req.arrayBuffer(),
+  });
+  return c.json(stored, 201);
+});
+
+/**
+ * GET /v1/threads/:id/attachments/:attachmentID — a picture from the conversation, or
+ * one of the feedback's own screenshots. Uploads no message has claimed aren't served.
+ */
+threadRoutes.get('/threads/:id/attachments/:attachmentID', requireAppKey, requireReporter, rateLimit('READ_LIMIT'), async (c) => {
+  const id = c.req.param('id');
+  await ownThread(c, id);
+  const attachmentID = c.req.param('attachmentID');
+
+  const row =
+    (await c.env.DB.prepare('SELECT r2_key FROM attachments WHERE id = ? AND feedback_id = ?')
+      .bind(attachmentID, id)
+      .first<{ r2_key: string }>()) ??
+    (await c.env.DB.prepare(
+      'SELECT r2_key FROM message_attachments WHERE id = ? AND feedback_id = ? AND message_id IS NOT NULL',
+    )
+      .bind(attachmentID, id)
+      .first<{ r2_key: string }>());
+  if (!row) throw Errors.notFound('No such attachment.');
+
+  const object = await c.env.ATTACHMENTS.get(row.r2_key);
+  if (!object) throw Errors.notFound('No such attachment.');
+  return new Response(object.body, {
+    headers: {
+      'Content-Type': object.httpMetadata?.contentType ?? 'application/octet-stream',
+      // A picture never changes under its id.
+      'Cache-Control': 'private, max-age=86400, immutable',
+    },
+  });
 });
 
 /**
